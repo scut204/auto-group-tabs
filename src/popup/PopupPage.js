@@ -22,6 +22,7 @@ class PopupPage extends React.Component {
     this.i18n = (key) => props.intl.formatMessage({ id: key });
     this.state = {
       enableAutoGroup: true,
+      enableShowGroupTitle: true,
       groupStrategy: 2,
       groupTabNum: 1,
     };
@@ -45,6 +46,12 @@ class PopupPage extends React.Component {
 
   onGroupTabNumChange = (value) => {
     const newState = { groupTabNum: value };
+    this.setState(newState);
+    chrome.storage.sync.set(newState);
+  };
+
+  onEnableShowGroupTitleChange = (value) => {
+    const newState = { enableShowGroupTitle: value };
     this.setState(newState);
     chrome.storage.sync.set(newState);
   };
@@ -79,6 +86,12 @@ class PopupPage extends React.Component {
             <Switch
               checked={this.state.enableAutoGroup}
               onChange={this.onEnableAutoGroupChange}
+            />
+          </Form.Item>
+          <Form.Item label={this.i18n("enable_show_group_title")}>
+            <Switch
+              checked={this.state.enableShowGroupTitle}
+              onChange={this.onEnableShowGroupTitleChange}
             />
           </Form.Item>
           <Form.Item label={this.i18n("min_number")}>

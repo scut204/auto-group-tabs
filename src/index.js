@@ -1,4 +1,4 @@
-import React from "react";
+import React, { Suspense, lazy } from "react";
 import {
   HashRouter,
   Routes,
@@ -9,7 +9,8 @@ import { IntlProvider } from "react-intl";
 import en_US from "./i18n/en_US";
 import zh_CN from "./i18n/zh_CN";
 import PopupPage from "./popup/PopupPage";
-import OptionsPage from "./options/OptionsPage";
+
+const OptionsPage = lazy(() => import("./options/OptionsPage"));
 
 const locale = chrome.i18n.getUILanguage();
 const messages = {
@@ -27,7 +28,14 @@ ReactDOM.render(
       <HashRouter>
         <Routes>
           <Route path="" element={<PopupPage />} />
-          <Route path="options" element={<OptionsPage />} />
+          <Route
+            path="options"
+            element={(
+              <Suspense fallback={<div />}>
+                <OptionsPage />
+              </Suspense>
+            )}
+          />
         </Routes>
       </HashRouter>
     </IntlProvider>
