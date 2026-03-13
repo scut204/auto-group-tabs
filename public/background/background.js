@@ -4,6 +4,7 @@ import { configStrategy, domainStrategy, secDomainStrategy } from "./strategy.js
 // 默认配置
 const DEFAULT_CONFIG = {
   enableAutoGroup: true, // 是否启动自动分组
+  enableShowGroupTitle: true, // 是否显示分组名称
   groupTabNum: 1, // 满足多少个tab时才进行分组
   groupStrategy: 2, // 分组策略
   configuration: defaultConfiguration // 配置文件内容
@@ -17,6 +18,17 @@ GROUP_STRATEGY_MAP.set(1, domainStrategy);
 GROUP_STRATEGY_MAP.set(2, secDomainStrategy);
 GROUP_STRATEGY_MAP.set(3, configStrategy);
 
+// 存储groupKey和对应的groupId
+const GROUP_MAP = new Map();
+// 监听group的删除事件，如果group被删除要清理Map，避免内存泄漏
+chrome.tabGroups.onRemoved.addListener((group) => {
+  GROUP_MAP.forEach((groupId, mapKey, map) => {
+    if (groupId === group.id) {
+      map.delete(mapKey);
+    }
+  });
+});
+
 // 监听tab变更事件
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   chrome.storage.sync.get(Object.keys(DEFAULT_CONFIG), (config) => {
@@ -27,7 +39,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     }
 
     // 如果不是http协议则ungroup掉
-    if (!(tab.url.startsWith("http") || tab.url.startsWith("https"))) {
+    if (!(tab.url && (tab.url.startsWith("http") || tab.url.startsWith("https")))) {
       // 如果用户手动拖拽tab到group中则ungroup会抛异常
       try {
         chrome.tabs.ungroup([tabId]);
@@ -68,31 +80,18 @@ function groupTabs(tab, strategy) {
       chrome.tabs.ungroup(tabIds);
       return;
     }
-    // 查询分组，如果分组存在则加入分组，否则新建分组
+    const groupKey = strategy.getGroupKey(tab, userConfig);
     const groupTitle = strategy.getGroupTitle(tab, userConfig);
-    if (groupTitle) {
-      chrome.tabGroups
-        .query({
-          title: groupTitle,
-          windowId: chrome.windows.WINDOW_ID_CURRENT,
-        })
-        .then((tabGroups) => {
-          if (tabGroups && tabGroups.length > 0) {
-            chrome.tabs.group({ tabIds, groupId: tabGroups[0].id });
-          } else {
-            chrome.tabs.group({ tabIds }).then((groupId) => {
-              const updateOptions = { title: groupTitle };
-              // 如果策略支持自定义颜色，则应用颜色
-              if (strategy.getGroupColor) {
-                const color = strategy.getGroupColor(tab, userConfig);
-                if (color) {
-                  updateOptions.color = color;
-                }
-              }
-              chrome.tabGroups.update(groupId, updateOptions);
-            });
-          }
-        });
+    if (groupKey) {
+      ensureGroup({
+        tabIds,
+        windowId: tab.windowId,
+        groupKey,
+        groupTitle,
+        strategy,
+        colorTab: tab,
+        activeTabId: tab.id,
+      });
     }
   });
 }
@@ -120,31 +119,33 @@ function groupAllTabs() {
       .query({ windowId: chrome.windows.WINDOW_ID_CURRENT, pinned: false })
       .then((tabs) => {
         const strategy = GROUP_STRATEGY_MAP.get(userConfig.groupStrategy);
-        // 按groupTitle分组，key为groupTitle，value为tabs
+        // 按groupKey分组，key为groupKey，value为{groupTitle, tabs}
         let tabGroups = {};
         tabs.forEach((tab) => {
+          const groupKey = strategy.getGroupKey(tab, userConfig);
           const groupTitle = strategy.getGroupTitle(tab, userConfig);
-          if (groupTitle) {
-            if (!tabGroups[groupTitle]) {
-              tabGroups[groupTitle] = [];
+          if (groupKey) {
+            if (!tabGroups[groupKey]) {
+              tabGroups[groupKey] = {
+                groupTitle,
+                tabs: [],
+              };
             }
-            tabGroups[groupTitle].push(tab);
+            tabGroups[groupKey].tabs.push(tab);
           }
         });
         // 调用chrome API 进行tabs分组
-        for (const groupTitle in tabGroups) {
-          const tabIds = tabGroups[groupTitle].map((tab) => tab.id);
-          if (tabGroups[groupTitle].length >= userConfig.groupTabNum) {
-            chrome.tabs.group({ tabIds }).then((groupId) => {
-              const updateOptions = { title: groupTitle };
-              // 如果策略支持自定义颜色，则应用颜色
-              if (strategy.getGroupColor && tabGroups[groupTitle].length > 0) {
-                const color = strategy.getGroupColor(tabGroups[groupTitle][0], userConfig);
-                if (color) {
-                  updateOptions.color = color;
-                }
-              }
-              chrome.tabGroups.update(groupId, updateOptions);
+        for (const groupKey in tabGroups) {
+          const groupedTabs = tabGroups[groupKey].tabs;
+          const tabIds = groupedTabs.map((tab) => tab.id);
+          if (groupedTabs.length >= userConfig.groupTabNum) {
+            ensureGroup({
+              tabIds,
+              windowId: groupedTabs[0].windowId,
+              groupKey,
+              groupTitle: tabGroups[groupKey].groupTitle,
+              strategy,
+              colorTab: groupedTabs[0],
             });
           } else {
             chrome.tabs.ungroup(tabIds);
@@ -152,6 +153,136 @@ function groupAllTabs() {
         }
       });
   });
+}
+
+function ensureGroup({
+  tabIds,
+  windowId,
+  groupKey,
+  groupTitle,
+  strategy,
+  colorTab,
+  activeTabId,
+}) {
+  const mapKey = getGroupMapKey(windowId, groupKey);
+  const groupId = GROUP_MAP.get(mapKey);
+
+  if (groupId !== undefined) {
+    chrome.tabs
+      .group({ tabIds, groupId })
+      .then(() => {
+        applyGroupUpdate(groupId, groupTitle, strategy, colorTab, activeTabId);
+      })
+      .catch(() => {
+        GROUP_MAP.delete(mapKey);
+        findOrCreateGroup({
+          tabIds,
+          windowId,
+          mapKey,
+          groupTitle,
+          strategy,
+          colorTab,
+          activeTabId,
+        });
+      });
+    return;
+  }
+
+  findOrCreateGroup({
+    tabIds,
+    windowId,
+    mapKey,
+    groupTitle,
+    strategy,
+    colorTab,
+    activeTabId,
+  });
+}
+
+function findOrCreateGroup({
+  tabIds,
+  windowId,
+  mapKey,
+  groupTitle,
+  strategy,
+  colorTab,
+  activeTabId,
+}) {
+  if (userConfig.enableShowGroupTitle && groupTitle) {
+    chrome.tabGroups
+      .query({
+        title: groupTitle,
+        windowId,
+      })
+      .then((tabGroups) => {
+        if (tabGroups && tabGroups.length > 0) {
+          const groupId = tabGroups[0].id;
+          GROUP_MAP.set(mapKey, groupId);
+          chrome.tabs.group({ tabIds, groupId }).then(() => {
+            applyGroupUpdate(groupId, groupTitle, strategy, colorTab, activeTabId);
+          });
+          return;
+        }
+
+        createGroup({
+          tabIds,
+          mapKey,
+          groupTitle,
+          strategy,
+          colorTab,
+          activeTabId,
+        });
+      });
+    return;
+  }
+
+  createGroup({
+    tabIds,
+    mapKey,
+    groupTitle,
+    strategy,
+    colorTab,
+    activeTabId,
+  });
+}
+
+function createGroup({
+  tabIds,
+  mapKey,
+  groupTitle,
+  strategy,
+  colorTab,
+  activeTabId,
+}) {
+  chrome.tabs.group({ tabIds }).then((groupId) => {
+    GROUP_MAP.set(mapKey, groupId);
+    applyGroupUpdate(groupId, groupTitle, strategy, colorTab, activeTabId);
+  });
+}
+
+function applyGroupUpdate(groupId, groupTitle, strategy, colorTab, activeTabId) {
+  const updateOptions = {};
+  if (userConfig.enableShowGroupTitle && groupTitle) {
+    updateOptions.title = groupTitle;
+  }
+  if (strategy.getGroupColor) {
+    const color = strategy.getGroupColor(colorTab, userConfig);
+    if (color) {
+      updateOptions.color = color;
+    }
+  }
+  if (Object.keys(updateOptions).length > 0) {
+    chrome.tabGroups.update(groupId, updateOptions);
+  }
+  // 自动分组时，将组移到标签栏最右边，新标签移到组内最右边
+  if (activeTabId) {
+    chrome.tabGroups.move(groupId, { index: -1 });
+    chrome.tabs.move(activeTabId, { index: -1 });
+  }
+}
+
+function getGroupMapKey(windowId, groupKey) {
+  return `${windowId}:${groupKey}`;
 }
 
 // function mergeSameTabs() {
